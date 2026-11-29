@@ -3,7 +3,8 @@ interpreter of its own, coupled with it, reading and writing its index within th
 ([CAP-289: journals kept in DynamoDB](mbse:mbse-basis/docs/capabilities/README.md#CAP-289), as
 [the stacked stores proposal](mbse:mbse-basis/proposals/STACKED-STORES.md#a-cache-layer-and-the-layer-below), its third
 stage, and [the journal storage proposal](mbse:mbse-basis/proposals/JOURNAL-STORAGE.md) state), written against
-mbse-schemas' public interface.
+mbse-schemas' public interface, but for the two gaps of mbse-schemas 0.40.0 the README names (`Transaction._raise`,
+`Transaction._given`).
 
 `Store(table, store=name)` is kept in one partition of a DynamoDB table. It is a `Builders.Store` holding the schemas
 alone, which each process gives it by its installs, and its transaction is one of the table's:
@@ -64,7 +65,6 @@ import boto3
 from botocore.exceptions import ClientError
 from mbse.Journals.Framework import Journals
 from mbse.Schemas.Framework import Builders, Plain
-from mbse.Schemas.Framework.Transactions import Frame
 
 from .Layer import Layer, Transaction, digest, installs
 from .Table import create_table, environment
@@ -228,8 +228,11 @@ class Store(Builders.Store):
         for _ in range(self.attempts):
             try:
                 with self._kept_scope(_Conflict) as txn:
-                    frames = [item for item in txn.exec(Frame(), expression, True) if isinstance(item, Frame)]
-                return frames
+                    list(txn.exec(self.References.OfFrame(lambda f: f), expression, True))
+                # each frame as `Builders.Store.transaction` gives it, its terminal ones left out, as the transaction
+                # keeps it (`_given`): mbse-schemas gives no public function giving the frame of a `References.OfFrame`
+                # value (a gap of mbse-schemas 0.40.0)
+                return [frame for frame in txn._given if not frame.terminal]
             except _Conflict:
                 continue
         raise Conflict(f"{self.table}/{self.store_name}: other stores committed first {self.attempts} times running")
@@ -246,7 +249,7 @@ class Store(Builders.Store):
         journal = None
         try:
             yield txn
-            txn.raised()
+            txn._raise()  # what mbse-schemas' scope raises at its end, which it gives no public name (0.40.0)
             layer.settle()
             layer.record()
             layer.uniques()

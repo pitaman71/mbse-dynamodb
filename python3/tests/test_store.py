@@ -9,8 +9,7 @@ import json
 
 import pytest
 from botocore.exceptions import ClientError
-from mbse.Schemas.Framework import Builders, Changes, Plain, Provenance
-from mbse.Schemas.Framework.Transactions import Frame
+from mbse.Schemas.Framework import Builders, Changes, Plain, Provenance, Transactions
 
 from mbse.Persistence.DynamoDB import Store as DynamoDB
 
@@ -91,10 +90,23 @@ def reference(store, path):
     return Plain.FromPlain(store)(store.registered("References.OfObject"), {"path": path})
 
 
+def plain_of(store, frame):
+    """A `References.OfFrame` value `txn.exec` gave, as plain data."""
+    return Plain.ToPlain(store)(frame.as_schema(), frame)
+
+
+def journal_of(store, frame):
+    """A frame's journal as plain data: a `References.OfFrame` value's, as `txn.exec` gives one, or a frame's
+    `store.transaction` gave back."""
+    if hasattr(frame, "as_schema"):
+        return plain_of(store, frame)["journal"]
+    return Plain.ToPlain(store)(store.registered("Changes.Transaction"), frame.journal)
+
+
 def assigned(store, frame):
     """The properties a frame's journal sets, by symbol, each its value as plain data (CAP-318)."""
     found = {}
-    for change in Plain.ToPlain(store)(store.registered("Changes.Transaction"), frame.journal).get("changes", []):
+    for change in journal_of(store, frame).get("changes", []):
         body = change.get("property", {}).get("set")
         if body is not None:
             found.setdefault(body["holder"], {})[body["name"]] = body["value"]
@@ -103,19 +115,22 @@ def assigned(store, frame):
 
 def state(store, frame):
     """A frame's journal but its id, as plain data: its symbols and the state its path's clauses referenced."""
-    plain = Plain.ToPlain(store)(store.registered("Changes.Transaction"), frame.journal)
+    plain = journal_of(store, frame)
     plain.pop("id", None)
     return plain
 
 
 def paths(store, frames):
     """Each frame's bindings, by symbol, as their paths, and the rest of its journal."""
-    return [({symbol: Plain.ToPlain(store)(target.as_schema(), target)["path"] for symbol, target in sorted(frame.items())},
+    return [({symbol: symbol_["reference"]["path"] for symbol, symbol_ in sorted(state(store, frame)["symbols"].items())}
+             if hasattr(frame, "as_schema") else
+             {symbol: Plain.ToPlain(store)(target.as_schema(), target)["path"] for symbol, target in sorted(frame.items())},
              state(store, frame)["changes"]) for frame in frames]
 
 
 def frames(items):
-    return [item for item in items if isinstance(item, Frame)]
+    """The frames of a stream `txn.exec` gave, each a `References.OfFrame` value, its completion markers left out."""
+    return [item for item in items if item.as_schema().name == "References.OfFrame"]
 
 
 def person(key, name, age=None, knows=()):
@@ -267,13 +282,13 @@ def test_a_transaction_spans_several_exec_calls(aws):
     kept = process()
     kept.transaction(person("bob", "Bob"))
     with kept.transaction() as txn:
-        (made,) = frames(txn.exec(Frame(), person("ada", "Ada", 36, knows=["bob"]), True))
-        assert made.journal is not None and len(kept.journal()) == 1  # nothing in the table yet
-        (found,) = frames(txn.exec(Frame(), named("Ada"), False))  # read-only: it reads what the first wrote
+        (made,) = frames(txn.exec(lambda f: f, person("ada", "Ada", 36, knows=["bob"]), True))
+        assert journal_of(kept, made) and len(kept.journal()) == 1  # nothing in the table yet
+        (found,) = frames(txn.exec(lambda f: f, named("Ada"), False))  # read-only: it reads what the first wrote
         assert paths(kept, [found]) == [({"x": contact("ada")}, [
             {"property": {"set": {"holder": "x", "name": "name", "value": "Ada"}}}])]
-        (older,) = frames(txn.exec({"x": found["x"]}, aged("Ada", 37), True))
-        assert assigned(kept, older) == {"x": {"name": "Ada", "age": 37}} and older.scope == "0"
+        (older,) = frames(txn.exec(found, aged("Ada", 37), True))  # what it found, given back
+        assert assigned(kept, older) == {"x": {"name": "Ada", "age": 37}} and older.scope.get() == "0"
     journal = kept.journal()
     assert [t["id"] for t in journal] == ["person/bob", "person/ada"]
     assert people(kept) == [("Ada", 37, ["Bob"], []), ("Bob", None, [], [])]
@@ -309,7 +324,7 @@ def test_its_frames_and_data_are_a_store_in_memorys(aws):
     (home,) = kept.transaction(update(contact("ada"), lambda _: _.x.name("Ada"), "home/1"))
     assert assigned(kept, home) == {"x": {"name": "Ada"}}
     with kept.transaction() as txn:
-        (given,) = frames(txn.exec(Frame(), lambda t: t.uid("home/2").mutations([lambda mu: mu.map(lambda m: m.symbols([
+        (given,) = frames(txn.exec(lambda f: f, lambda t: t.uid("home/2").mutations([lambda mu: mu.map(lambda m: m.symbols([
             lambda p: p.symbols({"x": reference(t._store, contact("ada"))}).spec([
                 lambda _: _.x.home(lambda h: h.city("Oslo"))])]))]), True))
     assert assigned(kept, given)["x"]["home"] == {"city": "Oslo"}
@@ -321,10 +336,11 @@ def test_read_only_it_halts_and_the_same_transaction_completes_it(aws):
     it; an error annotated on its frame, the scope then raising it and writing nothing."""
     kept = process()
     kept.transaction(person("ada", "Ada", 36))
+    older = kept.expressed(aged("Ada", 60))
     with kept.transaction() as txn:
-        (halted,) = frames(txn.exec(Frame(), aged("Ada", 60), False))
-        assert halted.remainder.subterm == "$.mutations[0].map.then[0].update"
-        (looped,) = frames(txn.exec(halted, halted.remainder, True))
+        (halted,) = frames(txn.exec(lambda f: f, older, False))
+        assert halted.remainder.get() == "$.mutations[0].map.then[0].update"
+        (looped,) = frames(txn.exec(halted, Transactions.remainder(older, halted.remainder.get()), True))
     assert assigned(kept, looped) == {"x": {"name": "Ada", "age": 60}} and people(kept) == [("Ada", 60, [], [])]
     split = lambda t: t.uid("split/2").mutations([lambda mu: mu.map(lambda m: m.symbols([lambda p: p.symbols(  # noqa
         {"x": t.crm.Person}).spec([lambda _: _.x.name("Ada")])])).then([lambda w: w.partition(lambda q: q.branches([
@@ -332,16 +348,20 @@ def test_read_only_it_halts_and_the_same_transaction_completes_it(aws):
                 {"x": t.crm.Person}).spec([lambda _: _.x.age(3)])]))]))]).then([lambda w3: w3.map(lambda m3: m3.symbols([
                     lambda p: p.symbols({"bk": t.crm.Book})]))]))])])
     with kept.transaction() as txn:
-        (joined,) = frames(txn.exec(Frame(), split, False))
-    assert joined.remainder is None and sorted(joined) == ["bk", "x"] and people(kept) == [("Ada", 3, [], [])]
+        (joined,) = frames(txn.exec(lambda f: f, split, False))
+    assert joined.remainder.get() is None and sorted(journal_of(kept, joined)["symbols"]) == ["bk", "x"]
+    assert people(kept) == [("Ada", 3, [], [])]
     nobody = reference(kept, contact("zed"))
     older = aged("Ada", 50)
     with pytest.raises(LookupError, match="no object of the store has its reference's path") as raised:
         with kept.transaction() as txn:
-            items = list(txn.exec([{"x": joined["x"]}, {"x": nobody}], lambda t: t.uid("older/1").mutations([
+            binding = lambda target: kept.References.OfFrame(lambda f: f.journal(lambda j: j.symbols(  # noqa: E731
+                {"x": lambda s: s.reference(target)})))
+            items = list(txn.exec([binding(reference(kept, contact("ada"))), binding(nobody)], lambda t: t.uid(
+                "older/1").mutations([
                 lambda mu: mu.update(lambda u: u.apply([lambda p: p.symbols({"x": t.crm.Person}).spec([
                     lambda _: _.x.age(50)])]))]), True))
-            assert [bool(frame.errors) for frame in frames(items)] == [False, True]
+            assert [bool(plain_of(kept, frame).get("errors")) for frame in frames(items)] == [False, True]
     assert len(raised.value.frames) == 2 and people(kept) == [("Ada", 3, [], [])]  # nothing written
     assert older
 
@@ -468,17 +488,18 @@ def test_a_counted_object_is_kept_and_refused_by_reference(aws):
     given = []
     kept.follow(given.append)
     with kept.transaction() as txn:
-        (made,) = frames(txn.exec(Frame(), tag, True))
-        with pytest.raises(LookupError, match="a counted 'crm.Tag' has no reference"):
-            made["g"]
-        (again,) = frames(txn.exec(Frame(), tag, True))  # the same uid: found again
+        (made,) = frames(txn.exec(lambda f: f, tag, True))
+        assert "g" not in journal_of(kept, made)["symbols"]  # its value names no counted object, annotated
+        assert "a counted 'crm.Tag' has no reference" in plain_of(kept, made)["errors"][0]["message"]
+        (again,) = frames(txn.exec(lambda f: f, tag, True))  # the same uid: found again
         (linked,) = frames(txn.exec(made, tagged, True))  # resumed within the transaction that gave it
-        assert not linked.errors
+        assert [(e["subterm"], "a counted 'crm.Tag' has no reference" in e["message"])  # no term failed: its value
+                for e in plain_of(kept, linked)["errors"]] == [("$", True)]  # names the counted Tag by nothing alone
     other = lambda t: t.uid("tag/2").mutations([lambda mu: mu.upsert(lambda u: u.exists([  # noqa: E731
         lambda p: p.symbols({"g": t.crm.Tag}).spec([lambda _: _.g.label("vip")])]))])
     kept.transaction(other)  # made, linked by nothing: no data a journal names, so nothing is committed
     with kept.transaction() as txn:
-        (made_again,) = frames(txn.exec(Frame(), other, True))  # another transaction's: another, linked
+        (made_again,) = frames(txn.exec(lambda f: f, other, True))  # another transaction's: another, linked
         frames(txn.exec(made_again, tagged, True))
     Tag = kept.registered("crm.Tag")
     assert held(kept, lambda layer: [row["values"] for row in layer.candidates(Tag)]) == [{"label": "vip"}] * 2
@@ -515,7 +536,7 @@ def test_a_transaction_held_open_overtaken_is_refused(aws):
     one.transaction(first_note("n1", "first"))
     with pytest.raises(DynamoDB.Conflict, match="another store committed first"):
         with two.transaction() as txn:
-            list(txn.exec(Frame(), appended("n3", "two's"), True))
+            list(txn.exec(lambda f: f, appended("n3", "two's"), True))
             one.transaction(appended("n2", "one's"))
     assert [t["id"] for t in two.journal()] == ["note/n1", "append/n2"] and lasts(two) == ["one's"]
 
@@ -655,7 +676,7 @@ def test_a_transaction_is_recorded_once_in_the_lowest_layer(aws):
     with pytest.raises(ValueError, match="a transaction's session has no id"):
         kept.transaction(lambda t: person("cy", "Cy")(t).uid("w6").session(lambda s: s.who("bea")))
     with kept.transaction() as txn:  # an imperative scope's record: its uid the store's, its session unknown
-        frames(txn.exec(Frame(), lambda t: t.mutations([lambda mu: mu.upsert(lambda u: u.exists([lambda p: p.symbols(
+        frames(txn.exec(lambda f: f, lambda t: t.mutations([lambda mu: mu.upsert(lambda u: u.exists([lambda p: p.symbols(
             {"b": t.crm.Book, "p": t.crm.Person}).spec([lambda _: _.b.contacts({"dee": lambda e: e.contact(_.p)})])]))]),
             True))
     assert len(held(kept, read)[0]) == 5

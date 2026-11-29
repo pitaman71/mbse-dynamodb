@@ -8,13 +8,12 @@ from __future__ import annotations
 import pytest
 from fastapi.testclient import TestClient
 from mbse.Schemas.Framework import Plain
-from mbse.Schemas.Framework.Transactions import Frame
 
 from mbse.Persistence.DynamoDB import Store as DynamoDB
 from mbse.Services.Rest import Service, Store
 
 from conftest import REGION
-from test_store import appended, assigned, crm, first_note, frames, lasts, people, person
+from test_store import appended, assigned, crm, first_note, frames, journal_of, lasts, people, person
 
 
 def transport(api):
@@ -70,12 +69,12 @@ def test_the_service_serves_the_store_kept_in_dynamodb_by_name(aws, monkeypatch)
     assert [t["id"] for t in again.state.service.store.journal()] == ["work.seed/1", "retitled/Kept in DynamoDB"]
     later = Store.Store(transport(again))
     with later.transaction() as txn:
-        (task,) = frames(txn.exec(Frame(), lambda t: t.uid("one/1").mutations([lambda mu: mu.map(lambda m: m.symbols([
+        (task,) = frames(txn.exec(lambda f: f, lambda t: t.uid("one/1").mutations([lambda mu: mu.map(lambda m: m.symbols([
             lambda p: p.symbols({"d": t.work.TaskDirectory, "x": t.work.Task}).spec([
                 lambda _: _.d.tasks({"TSK-001": lambda e: e.task(_.x)}),
                 lambda _: _.x.title("Kept in DynamoDB")])]))]), True))
     assert assigned(later, task) == {"x": {"title": "Kept in DynamoDB"}}  # its journal, through the client
-    assert Plain.ToPlain(later)(later.registered("Changes.Transaction"), task.journal)["changes"][0] == {"entry": {
+    assert journal_of(later, task)["changes"][0] == {"entry": {
         "insert": {"holder": {"symbol": "d"}, "adjacency": "tasks", "links": {"task": {"symbol": "x"}},
                    "properties": {"id": "TSK-001"}}}}  # the entry its clause names, with its properties
     keys = {item["key"]["S"][0] for item in first.state.service.store.client.scan(TableName="demo")["Items"]}
@@ -90,14 +89,14 @@ def test_a_client_transaction_spans_requests_in_one_transaction_of_the_table(aws
     api = Service.app([crm], kept)
     client = Store.Store(transport(api))
     with client.transaction() as txn:
-        frames(txn.exec(Frame(), person("ada", "Ada"), True))
-        frames(txn.exec(Frame(), person("bob", "Bob", knows=["ada"]), True))
+        frames(txn.exec(lambda f: f, person("ada", "Ada"), True))
+        frames(txn.exec(lambda f: f, person("bob", "Bob", knows=["ada"]), True))
         assert kept.journal() == []
     assert [t["id"] for t in kept.journal()] == ["person/ada"]  # one transaction, under its first expression's uid
     assert people(kept) == [("Ada", None, [], []), ("Bob", None, ["Ada"], [])]
     with pytest.raises(ValueError, match="stop"):
         with client.transaction() as txn:
-            frames(txn.exec(Frame(), person("cy", "Cy"), True))
+            frames(txn.exec(lambda f: f, person("cy", "Cy"), True))
             raise ValueError("stop")
     assert len(kept.journal()) == 1
 
@@ -118,6 +117,6 @@ def test_two_services_over_one_store_kept_in_dynamodb(aws):
     assert lasts(kept) == ["here's"] and [t["id"] for t in kept.journal()] == ["note/n1", "append/n2", "append/n3"]
     with pytest.raises(Store.Unavailable, match="another store committed first"):
         with there.transaction() as txn:
-            frames(txn.exec(Frame(), appended("n4", "there's again"), True))
+            frames(txn.exec(lambda f: f, appended("n4", "there's again"), True))
             here.transaction(appended("n5", "here's again"))
     assert lasts(kept) == ["here's again"]

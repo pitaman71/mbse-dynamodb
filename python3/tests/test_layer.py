@@ -1,6 +1,6 @@
 """The store kept in DynamoDB's interpreter, `Layer`, as a layer's class of mbse-schemas' base class (suite LAY's
 kinds of case): what it gives the base class and what it does not touch; schema objects read as the store in memory
-reads them; its savepoints; and what a transaction's writes leave, as the index and the journal keep it."""
+reads them; and what a transaction's writes leave, as the index and the journal keep it."""
 
 from __future__ import annotations
 
@@ -9,13 +9,12 @@ import re
 
 import pytest
 from mbse.Schemas.Framework import Builders, Changes, Paths, Plain, Provenance, Transactions
-from mbse.Schemas.Framework.Transactions import Frame
 
 from mbse.Persistence.DynamoDB import Layer, Store as DynamoDB
 
 from conftest import REGION
-from test_store import (BOOK, contact, first_note, frames, held, keys, lasts, memory, note, people, people_in_memory,
-                        person, process, reference, update)
+from test_store import (BOOK, aged, contact, first_note, frames, held, keys, lasts, memory, note, people,
+                        people_in_memory, person, process, reference, update)
 
 
 def private(cls):
@@ -42,6 +41,8 @@ def test_the_layer_is_an_interpreter_of_its_own_and_overrides_no_private_name(aw
     for module in (Layer, DynamoDB):
         source = inspect.getsource(module)
         assert not re.findall(rf"\b(?:{modules})\._\w+", source) and "_check_uniques" not in source
+    # a transaction's private names, the two gaps of mbse-schemas 0.40.0 the README names, and no other
+    assert set(re.findall(r"\btxn\._(\w+)", inspect.getsource(DynamoDB) + inspect.getsource(Layer))) == {"raise", "given"}
     with kept.transaction() as txn:
         assert isinstance(txn, Transactions.Transaction) and layer.state is not None and layer.life is txn.life_
     assert layer.state is None and layer.life is None
@@ -59,7 +60,7 @@ def test_outside_its_transaction_it_reads_nothing(aws):
         with pytest.raises(ValueError, match="one at a time"):
             kept.transaction(person("ada", "Ada"))
     with pytest.raises(ValueError, match="this one has ended"):
-        txn.exec(Frame(), person("ada", "Ada"), True)
+        txn.exec(lambda f: f, person("ada", "Ada"), True)
     with pytest.raises(AttributeError, match="_hidden"):
         kept.transaction(lambda t: t._hidden)
 
@@ -93,29 +94,37 @@ def test_schema_objects_are_read_as_a_store_in_memory_reads_them(aws):
             layer.create(OfObject, {})
 
 
-def test_a_savepoint_undoes_what_it_wrote(aws):
-    """A savepoint that raises undoes each write it made, the transaction's state as it was before it: objects made,
-    properties set, entries inserted and removed, paths given and taken."""
+def test_an_error_raised_having_written_refuses_the_commit(aws):
+    """An error of no one frame, which `txn.exec` raises after the input frame's interpretation wrote: what it wrote
+    stays until the transaction ends, and caught, the scope's end raises it, the table written nothing (mbse-schemas
+    0.40.0, LAY-06); one raised before anything was written leaves the transaction to commit."""
     kept = process()
     kept.transaction(person("ada", "Ada", 36))
-    layer = kept._kept_layer
-    Person, Book = kept.registered("crm.Person"), kept.registered("crm.Book")
-    with kept.transaction():
-        ada, book = layer.designated(contact("ada")), layer.designated(BOOK)
-        (holds,) = layer.entries(book, Book, "contacts")
-        with pytest.raises(RuntimeError, match="undone"):
-            with layer.savepoint():
-                bob = layer.create(Person, {"name": {"set": {"value": "Bob"}}})
-                layer.insert(book, Book, "contacts", {"contact": bob}, {"key": "bob"})
-                layer.assign(ada, Person, "age", {"clear": {}})
-                layer.assign(ada, Person, "name", {"set": {"value": "Ada L."}})
-                layer.remove(book, Book, "contacts", [0])
-                layer.remove(book, Book, "contacts", [])
-                layer.upserted(("k",), bob)
-                raise RuntimeError("undone")
-        assert layer.entries(book, Book, "contacts") == [holds] and ada["values"] == {"name": "Ada", "age": 36}
-        assert layer.designated(contact("bob")) is None and layer.designated(contact("ada")) is ada
-        assert layer.upserted(("k",)) is None and not layer.held.missed and layer.held.log == []
+    layer, length = kept._kept_layer, len(kept.journal())
+    given = layer.given
+    errors = []
+
+    def failing(target):
+        raise LookupError("no reference to give")
+    layer.given = failing  # met as a frame is given back, after its terms wrote
+    with pytest.raises(LookupError, match="no reference to give") as raised:
+        with kept.transaction() as txn:
+            with pytest.raises(LookupError) as caught:
+                list(txn.exec(lambda f: f, aged("Ada", 40), True))
+            errors.append(caught.value)
+            assert held_age(layer) == 40  # what it wrote, until the transaction ends
+    assert raised.value is errors[0] and len(kept.journal()) == length and people(kept)[0][1] == 36
+    layer.given = given
+    with kept.transaction() as txn:
+        with pytest.raises(TypeError, match="txn.exec takes frames"):
+            list(txn.exec([42], aged("Ada", 41), True))  # before it wrote anything
+        list(txn.exec(lambda f: f, aged("Ada", 41), True))
+    assert people(kept)[0][1] == 41 and len(kept.journal()) == length + 1
+
+
+def held_age(layer):
+    """Ada's age, as the transaction open holds it."""
+    return layer.designated(contact("ada"))["values"]["age"]
 
 
 def test_a_removal_and_its_owner_given_again_in_one_transaction(aws):
@@ -139,9 +148,9 @@ def test_a_removal_and_its_owner_given_again_in_one_transaction(aws):
                 lambda _: _.b.contacts(lambda a: a.remove(lambda e: e.key("bob"))),
                 lambda _: _.y.name("Robert"), lambda _: _.y.name("Bob")])]))])])
     with kept.transaction() as txn:
-        (frame,) = frames(txn.exec(Frame(), churn, True))
-        with pytest.raises(LookupError, match="has no reference"):
-            frame["x"]  # deleted, or left with no owner: refused
+        (frame,) = frames(txn.exec(lambda f: f, churn, True))
+        given = Plain.ToPlain(kept)(frame.as_schema(), frame)  # deleted, or left with no owner: no reference
+        assert "x" not in given["journal"]["symbols"] and "has no reference" in given["errors"][0]["message"]
         assert kept._kept_layer.designated(contact("ada")) is None
     twin = memory()
     for spec in (person("bob", "Bob"),):
@@ -151,8 +160,8 @@ def test_a_removal_and_its_owner_given_again_in_one_transaction(aws):
     (transaction,) = kept.journal()[-1:]
     assert not [c for c in transaction["changes"] if "property" in c]  # Bob's name set and set back: no change
     with kept.transaction() as txn:  # made, and its owning entry removed: deleted, nothing committed
-        frames(txn.exec(Frame(), person("zed", "Zed"), True))
-        frames(txn.exec(Frame(), lambda t: t.uid("unzed/1").mutations([lambda mu: mu.map(lambda m: m.symbols([
+        frames(txn.exec(lambda f: f, person("zed", "Zed"), True))
+        frames(txn.exec(lambda f: f, lambda t: t.uid("unzed/1").mutations([lambda mu: mu.map(lambda m: m.symbols([
             lambda p: p.symbols({"b": t.crm.Book})])).then([lambda w: w.update(lambda u: u.apply([lambda p: p.symbols(
                 {"b": t.crm.Book}).spec([lambda _: _.b.contacts(lambda a: a.remove(lambda e: e.key("zed")))])]))])]),
             True))

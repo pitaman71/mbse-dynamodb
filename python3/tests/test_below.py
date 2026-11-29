@@ -10,7 +10,6 @@ from __future__ import annotations
 import itertools
 
 import pytest
-from mbse.Schemas.Framework.Transactions import Frame
 
 from mbse.Persistence.DynamoDB.Store import Store
 
@@ -144,4 +143,3 @@ def test_the_suite_kept_its_layer_below_in_dynamodb(run, module_aws):
     """What the suite wrote to its layers below, the table journaled."""
     head = module_aws.get_item(TableName="blw", Key={"store": {"S": "blw-0"}, "key": {"S": "H"}})["Item"]
     assert int(head["seq"]["N"]) > 0
-    assert Frame  # the frames the suite's cases read are mbse-schemas' own

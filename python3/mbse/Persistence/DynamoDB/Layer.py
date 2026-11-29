@@ -24,7 +24,7 @@ its `oid`. Schema objects are the store's own, read as mbse-schemas' interpreter
 What a transaction changed is read, net, from its log of writes (`changes`), and gathered as a `Changes.Transaction`
 (mbse-schemas' journal language) by mbse-schemas' `Changes.gather`, as every layer's is: the journal transaction the
 store commits. A frame given back is its journal, the state its path's clauses referenced or changed, which mbse-schemas
-writes through the hooks that read (`Changes.state`); a savepoint holds no journal of its own. The transaction is recorded by
+writes through the hooks that read (`Changes.state`). The transaction is recorded by
 mbse-schemas' `Provenance.record`, as every layer's is; a callback is built by the store's `expressed`, as any layer's
 is, given the store's schemas by name, so that `Changes.apply` works within it. It uses mbse-schemas' public interface
 alone.
@@ -32,7 +32,6 @@ alone.
 
 from __future__ import annotations
 
-import contextlib
 import hashlib
 import itertools
 import json
@@ -42,7 +41,7 @@ from types import SimpleNamespace
 from typing import Any
 
 from mbse.Schemas.Framework import Builders, Changes, Plain, Provenance, Schemas, Transactions
-from mbse.Schemas.Framework.Transactions import Frame, Refused, Remainder
+from mbse.Schemas.Framework.Transactions import Refused
 
 __all__ = ["Layer", "Transaction", "canonical", "digest", "installs"]
 
@@ -114,38 +113,34 @@ def installs(store: Any, plain: PlainData) -> bool:
     return isinstance(plain, list) and any(installs(store, value) for value in plain)
 
 
+def _from_root(expression: Any, term: Any) -> bool:
+    """Whether `term`, a term of `expression` or the expression itself, is where it starts: the expression, or its root
+    term, as an install reaches a layer, from a cache layer's copy of it or from a caller."""
+    subterm = Transactions.subterm(term)
+    return subterm == "$" or any(Transactions.subterm(entry.term) == subterm for entry in expression.mutations)
+
+
 class Transaction(Transactions.Transaction):
     """The transaction open on a store kept in DynamoDB, which `with store.transaction() as txn:` gives: its `exec`, as
-    mbse-schemas' transaction gives it, each frame it gave kept, so that the scope raises the first error annotated on
-    one at its end (`raised`)."""
+    mbse-schemas' transaction gives it, refused at once once the transaction has ended. Its scope's end raises what
+    mbse-schemas' transaction raises there: an error its `exec` raised having written, else the first error annotated
+    on a frame it gave (`Transactions.Transaction._raise`, which `Store` calls)."""
 
     def __init__(self, layer: Layer, life: Any) -> None:
         super().__init__(layer, life)
-        self.life_, self.frames = life, []
+        self.life_ = life
 
-    def exec(self, frame: Any, remainder: Any, allow_write: bool, terminal: bool = False) -> Iterator[Any]:
+    def exec(self, frame: Any, remainder: Any, allow_write: bool) -> Iterator[Any]:
         if self.life_.ended:
             raise ValueError("a transaction's exec runs within it: this one has ended (store.transaction)")
-        return self._kept(super().exec(frame, remainder, allow_write, terminal))
-
-    def _kept(self, stream: Iterator[Any]) -> Iterator[Any]:
-        for item in stream:
-            if isinstance(item, Frame):
-                self.frames.append(item)
-            yield item
-
-    def raised(self) -> None:
-        """The first error annotated on a frame its `exec` gave, raised, its `frames` every frame it gave."""
-        failed = next((frame for frame in self.frames if frame.errors), None)
-        if failed is not None:
-            error = failed.errors[0].error or RuntimeError(failed.errors[0].message)
-            error.frames = self.frames  # type: ignore[attr-defined]
-            raise error
+        return super().exec(frame, remainder, allow_write)
 
 
 class _State:
     """A transaction's state: the rows and entries it read or made, as it holds them; what the index held of each row
-    before it; its log of writes, each with how it is undone, last; and what it is known by."""
+    before it; its log of writes; and what it is known by. What it wrote stays until it ends: a write that fails
+    leaves what it wrote, and the transaction, refused, commits nothing (mbse-schemas 0.40.0, one proposals per
+    transaction)."""
 
     def __init__(self, seq: int) -> None:
         self.seq = seq  # the number of the journal's transaction it commits as
@@ -167,12 +162,8 @@ class _State:
         self.life = SimpleNamespace(ended=False)
 
     def logged(self, kind: str, *record: Any) -> None:
-        """A write, its kind and what it wrote, and how it is undone, last."""
+        """A write, its kind and what it wrote."""
         self.log.append((kind, *record))
-
-    def undo(self, mark: int) -> None:
-        while len(self.log) > mark:
-            self.log.pop()[-1]()
 
     def oid(self) -> str:
         """A new object's oid, or an entry's eid: in the order they are made, those of later transactions after."""
@@ -211,42 +202,34 @@ class Layer(Transactions.Interpreter):
             raise ValueError("a store kept in DynamoDB is read and written within a transaction (store.transaction)")
         return self.state
 
-    def exec(self, txn: Transactions.Transaction, frame: Any, remainder: Any, allow_write: bool,
-             terminal: bool = False) -> Iterator[Any]:
-        """`txn.exec`: a callback is built as an expression is, outside the transaction; an install, an expression whose
-        upsert or update binds a symbol of a meta-schema, executed from its root, is run in the store's schemas alone,
-        which the table does not hold, committed at once; the first expression given is the transaction's own, its
-        uid and its record's."""
+    def exec(self, txn: Transactions.Transaction, frame: Any, remainder: Any, allow_write: bool) -> Iterator[Any]:
+        """`txn.exec`: `remainder` the visitor of the term where execution starts, a callback building an expression,
+        built as an expression is, outside the transaction, or None; an install, an expression whose upsert or update
+        binds a symbol of a meta-schema, executed from its root, is run in the store's schemas alone, which the table
+        does not hold, committed at once; the first expression given is the transaction's own, its uid and its
+        record's."""
         store = self.store
-        given = remainder if isinstance(remainder, Remainder) else store.expressed(remainder)
-        expression = given.transaction if isinstance(given, Remainder) else given
+        term = remainder if remainder is None or hasattr(remainder, "as_schema") else store.expressed(remainder)
+        if term is None:
+            return super().exec(txn, frame, None, allow_write)
+        expression = Transactions.expression(term)
         plain = Plain.ToPlain(store).Transaction(expression)
-        if (not isinstance(given, Remainder) or len(given.at) <= 3) and installs(store, plain):
-            inputs = [frame] if isinstance(frame, Mapping) else list(frame)
+        if _from_root(expression, term) and installs(store, plain):
+            inputs = [frame] if hasattr(frame, "as_schema") or callable(frame) else list(frame)
             with Builders.Store.transaction(store) as local:
-                items = list(local.exec(inputs, expression, allow_write, terminal))
+                items = list(local.exec(inputs, expression, allow_write))
             return iter(items)
         state = self.held
         if state.first is None:
             state.first = expression
             state.uid = plain.get("uid")
-        return super().exec(txn, frame, given, allow_write, terminal)
+        return super().exec(txn, frame, term, allow_write)
 
     def uid(self) -> str:
         state = self.held
         if state.uid is None:
             state.uid = str(uuid.uuid4())
         return state.uid
-
-    @contextlib.contextmanager
-    def savepoint(self) -> Iterator[None]:
-        state = self.held
-        mark = len(state.log)
-        try:
-            yield
-        except BaseException:
-            state.undo(mark)
-            raise
 
     # --- Rows and entries, read from the index ---
 
@@ -452,8 +435,7 @@ class Layer(Transactions.Interpreter):
             values[name] = verb["set"]["value"]
         else:
             values.pop(name, None)
-        self.held.logged("assign", row, name, had, old,
-                         lambda: values.__setitem__(name, old) if had else values.pop(name, None))
+        self.held.logged("assign", row, name, had, old)
 
     def insert(self, target: Any, schema: Any, name: str, links: dict[str, Any], values: dict[str, Any]) -> None:
         state = self.held
@@ -473,12 +455,7 @@ class Layer(Transactions.Interpreter):
         state.entries[entry["eid"]] = entry
         for other in objects:
             state.lists[other["oid"]].append(entry["eid"])
-
-        def undo() -> None:
-            entry["gone"] = True
-            for other in objects:
-                state.lists[other["oid"]].remove(entry["eid"])
-        state.logged("insert", entry, row, undo)
+        state.logged("insert", entry, row)
         for link, owned in linked.items():  # an object owned through it is placed: its owner's path, a step on
             if _owns(self.store.registered(owned["schema"]), relation, link):
                 self._placed(owned, entry, link)
@@ -512,16 +489,7 @@ class Layer(Transactions.Interpreter):
             state.paths[canonical(path)] = row["oid"]
             state.vacated.discard(canonical(path))
         row["path"] = path
-
-        def undo() -> None:
-            row["path"] = old
-            if path is not None:
-                state.paths.pop(canonical(path), None)
-                state.vacated.add(canonical(path))
-            if old is not None:
-                state.paths[canonical(old)] = row["oid"]
-                state.vacated.discard(canonical(old))
-        state.logged("path", row, old, undo)
+        state.logged("path", row, old)
         for entry, link, owned in self._owned(row):
             self._placed(owned, entry, link)
 
@@ -530,9 +498,7 @@ class Layer(Transactions.Interpreter):
         row = self._own(target)
         relation = schema.adjacencies[name].relation
         if not positions:  # a removal that removed nothing: what a writer whose view was stale sends (CAP-293)
-            if relation.name not in state.missed:
-                state.missed.add(relation.name)
-                state.logged("missed", lambda: state.missed.discard(relation.name))
+            state.missed.add(relation.name)
             return
         held = self.entries(row, schema, name)
         for index in positions:
@@ -543,14 +509,12 @@ class Layer(Transactions.Interpreter):
         left with no owner, its path and its own's gone, until it is given another."""
         state = self.held
         entry["gone"] = True
-        state.logged("remove", entry, holder, lambda: entry.__setitem__("gone", False))
+        state.logged("remove", entry, holder)
         relation = self.store.registered(entry["relation"])
         for link, oid in entry["links"].items():
             owned = self._row(oid)
             if _owns(self.store.registered(owned["schema"]), relation, link):
-                if oid not in state.orphans:
-                    state.orphans.add(oid)
-                    state.logged("orphan", lambda oid=oid: state.orphans.discard(oid))
+                state.orphans.add(oid)
                 if not self._owning(owned):
                     self._place(owned, None)
 
@@ -563,18 +527,13 @@ class Layer(Transactions.Interpreter):
         state.rows[row["oid"]] = row
         state.schemas[row["oid"]] = row["schema"]
         state.lists[row["oid"]] = []
-
-        def undo() -> None:
-            row["gone"] = True
-            del state.rows[row["oid"]]
-        state.logged("create", row, undo)
+        state.logged("create", row)
         return row
 
     def upserted(self, index: tuple[Any, ...], made: Any = None) -> Any:
         state = self.held
         if made is not None:
             state.upserted[index] = made
-            state.logged("upserted", lambda: state.upserted.pop(index, None))
             return made
         return state.upserted.get(index)
 
@@ -600,7 +559,7 @@ class Layer(Transactions.Interpreter):
                 if row["gone"] or self._owning(row):
                     continue
                 row["gone"] = True
-                state.logged("delete", row, lambda row=row: row.__setitem__("gone", False))
+                state.logged("delete", row)
                 for entry in self._entries(row):
                     self._drop(entry, None)
 
