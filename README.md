@@ -88,19 +88,23 @@ Where the user's decisions were silent, the simplest choice consistent with them
   and `where`, else a uid of the store's, the time and `unknown`, as mbse-schemas' store in memory records one.
 - **One transaction at a time** is open on a store; another, in the same process, is refused.
 
-`Layer` and `Store` use mbse-schemas' public interface alone (CAP-306), which, since mbse-schemas 0.36.0, gives a layer
+`Layer` and `Store` use mbse-schemas' public interface (CAP-306), which, since mbse-schemas 0.36.0, gives a layer
 what every layer shares, one copy, each through its interpreter's hooks: `Transactions.Refused`, what `given` gives
 for an object that has no reference; `Interpreter.check_uniques`, the unique clauses checked at commit;
 `Transactions.single`, a relation holding one entry at most; `References.implied`, the schema a path implies;
 `Changes.gather`, a transaction's journal from what it changed, net; since mbse-schemas 0.38.0, each frame given back
 its journal, the state its path's clauses referenced or changed, which the base interpreter writes through the same
-hooks (`Changes.state`), `given` giving an object's reference alone and a savepoint no journal; `Provenance.record`,
-its record; and
-`store.expressed`, an expression built from a callback given the store's schemas by name, so that `Changes.apply`
-works within a callback given this store. `Layer` reads what a transaction changed, net, from its log, and gives it
-`Changes.gather`; a counted object's values it leaves out, so that a counted object nothing links commits nothing. Its
-transaction keeps the frames its `exec` gave to raise the first error of one (`Transaction.raised`), as mbse-schemas'
-private `Transaction._raise` does: not shared yet.
+hooks (`Changes.state`), `given` giving an object's reference alone; since 0.39.0, `txn.exec` over visitors,
+`References.OfFrame` values and the term where the rest starts (`Transactions.expression`, `Transactions.subterm`);
+`Provenance.record`, its record; and `store.expressed`, an expression built from a callback given the store's schemas
+by name, so that `Changes.apply` works within a callback given this store. `Layer` reads what a transaction changed,
+net, from its log, and gives it `Changes.gather`; a counted object's values it leaves out, so that a counted object
+nothing links commits nothing. What a transaction wrote stays until it ends, one transaction holding every write, as
+mbse-schemas 0.40.0 has it: there is no savepoint. Two of mbse-schemas' private names are used, for want of a public
+one (gaps of mbse-schemas 0.40.0): the scope's end raises what mbse-schemas' scope raises there, an error `exec`
+raised having written, else the first error annotated on a frame it gave (`Transaction._raise`); and
+`store.transaction(spec)` gives its frames as `Builders.Store.transaction` does, as the transaction keeps them
+(`Transaction._given`), no public function giving the frame of a `References.OfFrame` value.
 
 ## Testing it
 

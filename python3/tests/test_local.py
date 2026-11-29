@@ -7,7 +7,6 @@ import os
 import uuid
 
 import pytest
-from mbse.Schemas.Framework.Transactions import Frame
 
 from mbse.Persistence.DynamoDB import Store
 from test_store import (after, appended, crm, first_note, frames, lasts, memory, overtaking, people, people_in_memory,
@@ -38,8 +37,8 @@ def test_a_store_kept_in_dynamodb_local(local):
     name = f"store-{uuid.uuid4()}"
     one, twin = kept(name, max_actions=8), memory()
     with one.transaction() as txn:
-        frames(txn.exec(Frame(), person("bob", "Bob"), True))
-        frames(txn.exec(Frame(), person("ada", "Ada", 36, knows=["bob"]), True))
+        frames(txn.exec(lambda f: f, person("bob", "Bob"), True))
+        frames(txn.exec(lambda f: f, person("ada", "Ada", 36, knows=["bob"]), True))
     for spec in (person("bob", "Bob"), person("ada", "Ada", 36, knows=["bob"])):
         twin.transaction(spec)
     for spec in (pet("bob", "rex", "dog"), person("cy", "Cy"), unbooked("cy"), first_note("n1", "first")):
@@ -55,6 +54,6 @@ def test_a_store_kept_in_dynamodb_local(local):
     assert lasts(kept(name)) == ["two's"] and [t["id"] for t in two.journal()][-2:] == ["append/n4", "append/n5"]
     with pytest.raises(Store.Conflict):
         with two.transaction() as txn:
-            frames(txn.exec(Frame(), appended("n6", "two's again"), True))
+            frames(txn.exec(lambda f: f, appended("n6", "two's again"), True))
             one.transaction(appended("n7", "one's last"))
     assert [t["id"] for t in kept(name).journal()][-1] == kept(name).head() == "append/n7"
