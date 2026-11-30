@@ -67,7 +67,7 @@ holds the journal, the index and the head is `Store`'s module docstring; the lay
 (`Store.Layout`). mbse-dynamodb 0.4.0 keeps its index otherwise than 0.2 and 0.3 did: a table they wrote is refused
 where the store is made.
 
-mbse-dynamodb 0.8.0, on mbse-schemas 0.41.1, changes what a caller sees: a transaction another store committed before
+mbse-dynamodb 0.8.0, on mbse-schemas 0.41.2, changes what a caller sees: a transaction another store committed before
 is no longer interpreted again within the store (`attempts` is gone), but refused, for its caller to run again; and
 `Store.Conflict` is gone, the refusal a `RuntimeError` saying that another store committed first.
 
@@ -116,28 +116,12 @@ hooks (`Changes.state`), `given` giving an object's reference alone; since 0.39.
 `Provenance.record`, its record; `store.expressed`, an expression built from a callback given the store's schemas by
 name, so that `Changes.apply` works within a callback given this store; since 0.41.0, `Interpreter.transaction()`, by
 which a layer gives its transaction, and `Transaction.refusal`, what refuses it, which its commit reads; and since
-0.41.1, `store.interpreter()`, by which a store gives its layer's interpreter. `Layer` reads what a transaction
-changed, net, from its log, and gives it `Changes.gather`; a counted object's values it leaves out, so that a counted
-object nothing links commits nothing. What a transaction wrote stays until it ends, one transaction holding every
+0.41.1, `store.interpreter()`, by which a store gives its layer's interpreter; and since 0.41.2, the object a
+reference designates read through the store's interpreter (`designated`, `schema_of`), so that an expression naming
+one by its reference is built within this store's transaction. `Layer` reads what a transaction changed, net, from its
+log, and gives it `Changes.gather`; a counted object's values it leaves out, so that a counted object nothing links
+commits nothing. What a transaction wrote stays until it ends, one transaction holding every
 write: there is no savepoint. No private name of mbse-schemas is used.
-
-## Blocked
-
-Gaps of siblings, on mbse-schemas 0.41.1, each kept by a test expected to fail, strictly, until it is fixed there:
-
-- **mbse-schemas reads what a layer's interpreter designates as a store in memory's object.** Building an expression
-  that names an object by its reference, within a transaction of a store whose interpreter is not one in memory,
-  mbse-schemas writes its spec by the schema of the object `store.interpreter().designated` gives, read as a store in
-  memory's (`_reader(store, target).as_schema()` in `Transactions._recorded_schema`), not through the interpreter's
-  `schema_of`: a row of this store's is refused (`AttributeError`). It is met where a callback given to `txn.exec`
-  names one, and where a cache layer copies its expression into this store, within its transaction: seven cases of
-  BLW (`tests/test_below.py`, `COPIED_BY_REFERENCE`), and `tests/test_store.py`'s
-  `test_a_callback_naming_an_object_by_reference_built_within_its_transaction`.
-- **mbse-rest 0.6.0's client gives its transaction by overriding `store.transaction`**, not by its interpreter: a
-  cache layer opens its layer below's by `below.interpreter().transaction()` since mbse-schemas 0.41.0, so that over
-  mbse-rest's `Remote` it opens one in memory, of a store holding the schemas alone, and reads nothing of the
-  service's. `tests/test_rest.py`'s cases through the client are so expected to fail; what the service answers over
-  HTTP is held meanwhile.
 
 ## Testing it
 
@@ -147,7 +131,7 @@ cd python3 && uv sync && uv run coverage run -m pytest && uv run coverage report
 
 The tests need no AWS account: DynamoDB is mocked by moto. Besides the store's own cases, they run mbse-schemas' suite
 BLW with a store kept in DynamoDB as the layer below a cache layer, from the sibling checkout, and mbse-rest's service
-serving a store kept in DynamoDB; what a sibling's gap keeps from passing is expected to fail, strictly (Blocked).
+serving a store kept in DynamoDB, and mbse-rest's client, a cache layer over the service, reading it.
 With DynamoDB Local running, also run the tests against it:
 
 ```sh

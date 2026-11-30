@@ -15,15 +15,6 @@ from mbse.Persistence.DynamoDB import Store as DynamoDB
 
 from conftest import REGION
 
-# A gap of mbse-schemas 0.41.1: an expression built within a transaction of a store whose interpreter is not one in
-# memory, naming an object by its reference, is refused, since mbse-schemas reads the object its interpreter
-# designates as a store in memory's (`Transactions._recorded_schema`, `_reader(store, target).as_schema()`) rather
-# than through the interpreter's `schema_of`: what a callback given to `txn.exec` builds, and a cache layer's copy of
-# its expression in the layer below. Expected to fail, strictly, until mbse-schemas reads it through the interpreter;
-# once they pass, the mark goes.
-DESIGNATED = pytest.mark.xfail(strict=True, raises=AttributeError, reason="mbse-schemas 0.41.1 reads what "
-                               "store.interpreter().designated gives as a store in memory's object (_recorded_schema)")
-
 
 def crm(txn):
     """crm.Person, owned by the singleton book by key, with a name, an age and a home; persons know persons, a set, and
@@ -332,14 +323,6 @@ def test_its_frames_and_data_are_a_store_in_memorys(aws):
     assert people(kept) == people_in_memory(twin) == [("Ada", 7, ["Bob"], []), ("Bob", 7, [], [("rex", "dog")])]
     (home,) = kept.transaction(update(contact("ada"), lambda _: _.x.name("Ada"), "home/1"))
     assert assigned(kept, home) == {"x": {"name": "Ada"}}
-
-
-@DESIGNATED
-def test_a_callback_naming_an_object_by_reference_built_within_its_transaction(aws):
-    """A callback given to `txn.exec`, built within the transaction, naming an object by its reference: the spec is
-    written by the schema of the object the reference designates, read within the transaction."""
-    kept = process()
-    kept.transaction(person("ada", "Ada"))
     with kept.transaction() as txn:
         (given,) = frames(txn.exec(lambda f: f, lambda t: t.uid("home/2").mutations([lambda mu: mu.map(lambda m: m.symbols([
             lambda p: p.symbols({"x": reference(t._store, contact("ada"))}).spec([
@@ -498,10 +481,10 @@ def test_a_counted_object_is_kept_and_refused_by_reference(aws):
     kept.transaction(person("ada", "Ada"))
     tag = lambda t: t.uid("tag/1").mutations([lambda mu: mu.upsert(lambda u: u.exists([lambda p: p.symbols(  # noqa
         {"g": t.crm.Tag}).spec([lambda _: _.g.label("vip")])]))])
-    tagged = kept.expressed(lambda t: t.uid("tagged/1").mutations([lambda mu: mu.map(lambda m: m.symbols([  # built
-        lambda p: p.symbols({"x": reference(t._store, contact("ada"))})])).then([lambda w: w.update(  # before it is
-            lambda u: u.apply([lambda p: p.symbols({"g": t.crm.Tag, "x": reference(t._store, contact("ada"))}).spec([
-                lambda _: _.g.on(lambda a: a.insert(lambda e: e.tagged(_.x)))])]))])]))  # given (DESIGNATED)
+    tagged = lambda t: t.uid("tagged/1").mutations([lambda mu: mu.map(lambda m: m.symbols([lambda p: p.symbols(  # noqa
+        {"x": reference(t._store, contact("ada"))})])).then([lambda w: w.update(lambda u: u.apply([lambda p: p.symbols(
+            {"g": t.crm.Tag, "x": reference(t._store, contact("ada"))}).spec([
+                lambda _: _.g.on(lambda a: a.insert(lambda e: e.tagged(_.x)))])]))])])
     given = []
     kept.follow(given.append)
     with kept.transaction() as txn:

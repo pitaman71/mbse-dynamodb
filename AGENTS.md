@@ -37,8 +37,8 @@ directory that holds `mbse/`; npm: the package's directory), where the package s
   transaction another store committed before is refused, and not interpreted again: its caller runs it again. Both
   use mbse-schemas' public interface alone, what every layer shares among it (README, Decided by an agent): no
   private name of it, nor a subclass overriding one (mbse-basis [CAP-306: a public store-below interface](https://github.com/pitaman71/mbse-basis/blob/main/docs/capabilities/README.md#CAP-306)),
-  which `tests/test_layer.py` checks. Gaps of siblings it meets are the README's Blocked, each kept by a test expected
-  to fail, strictly.
+  which `tests/test_layer.py` checks. A gap of a sibling it meets is recorded under Blocked in the README, kept by a
+  test expected to fail, strictly, until it is fixed there (mbse-basis PRI-032).
 - `mbse/Persistence/DynamoDB/Table.py` holds the settings (`MBSE_DYNAMODB_*`) and the table.
 - `tests/test_below.py` runs a sibling's notebook suite, mbse-schemas' BLW, from its checkout, case by case
   (`tests/notebooks.py`), the store kept in DynamoDB its layer below; `tests/test_rest.py` runs mbse-rest's service

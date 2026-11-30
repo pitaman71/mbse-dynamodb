@@ -156,7 +156,7 @@ def test_a_removal_and_its_owner_given_again_in_one_transaction(aws):
     for spec in (person("ada", "Ada"), person("bob", "Bob"), first_note("n1", "first"), first_note("n2", "second")):
         kept.transaction(spec)
     assert lasts(kept) == ["second"]  # the last replaced: one at most
-    churn = kept.expressed(lambda t: t.uid("churn/1").mutations([lambda mu: mu.map(lambda m: m.symbols([lambda p: p.symbols(  # noqa
+    churn = lambda t: t.uid("churn/1").mutations([lambda mu: mu.map(lambda m: m.symbols([lambda p: p.symbols(  # noqa
         {"x": reference(t._store, contact("ada")), "y": reference(t._store, contact("bob")), "b": t.crm.Book})])).then([
             lambda w: w.update(lambda u: u.apply([lambda p: p.symbols({"x": reference(t._store, contact("ada")),
                                                                       "y": reference(t._store, contact("bob")),
@@ -166,7 +166,7 @@ def test_a_removal_and_its_owner_given_again_in_one_transaction(aws):
                 lambda _: _.b.contacts(lambda a: a.remove(lambda e: e.key("ada"))),
                 lambda _: _.b.contacts({"robert": lambda e: e.contact(_.y)}),
                 lambda _: _.b.contacts(lambda a: a.remove(lambda e: e.key("bob"))),
-                lambda _: _.y.name("Robert"), lambda _: _.y.name("Bob")])]))])]))  # built before it is given (DESIGNATED)
+                lambda _: _.y.name("Robert"), lambda _: _.y.name("Bob")])]))])])
     with kept.transaction() as txn:
         (frame,) = frames(txn.exec(lambda f: f, churn, True))
         given = Plain.ToPlain(kept)(frame.as_schema(), frame)  # deleted, or left with no owner: no reference
