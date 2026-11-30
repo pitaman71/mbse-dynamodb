@@ -108,12 +108,18 @@ def test_a_failure_of_dynamodb_is_raised(aws):
     kept.client.put_item = put
     transact = kept.client.transact_write_items
 
-    def cancelled(**request):  # cancelled with no reason given: another store, as DynamoDB Local reports one
-        kept.client.transact_write_items = transact
-        raise ClientError({"Error": {"Code": "TransactionCanceledException", "Message": "cancelled"}},
-                          "TransactWriteItems")
-    kept.client.transact_write_items = cancelled
-    kept.transaction(person("ada", "Ada"))  # caught up, and interpreted again
+    def cancelled(*reasons):  # with no reason given, as DynamoDB Local reports another store; or another's commit
+        def cancel(**request):
+            kept.client.transact_write_items = transact
+            raise ClientError({"Error": {"Code": "TransactionCanceledException", "Message": "cancelled"},
+                               "CancellationReasons": [{"Code": reason} for reason in reasons]}, "TransactWriteItems")
+        return cancel
+    for reasons in ((), ("TransactionConflict",)):
+        kept.client.transact_write_items = cancelled(*reasons)
+        *_, end = kept.transduce(person("ada", "Ada"))()  # refused, nothing written: another store committed first
+        assert end.committed.get() is False and "another store committed first" in end.refusal.message.get()
+        assert kept.journal() == []
+    kept.transaction(person("ada", "Ada"))  # run again by its caller
     assert [t["id"] for t in kept.journal()] == ["person/ada"]
 
 

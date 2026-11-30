@@ -13,7 +13,7 @@ from mbse.Persistence.DynamoDB import Store as DynamoDB
 from mbse.Services.Rest import Service, Store
 
 from conftest import REGION
-from test_store import appended, assigned, crm, first_note, frames, journal_of, lasts, people, person
+from test_store import overtaking, appended, assigned, crm, first_note, frames, journal_of, lasts, people, person
 
 
 def transport(api):
@@ -120,3 +120,25 @@ def test_two_services_over_one_store_kept_in_dynamodb(aws):
             frames(txn.exec(lambda f: f, appended("n4", "there's again"), True))
             here.transaction(appended("n5", "here's again"))
     assert lasts(kept) == ["here's again"]
+
+
+def test_a_transaction_another_store_committed_before_is_unavailable_over_http(aws):
+    """A client's transaction, held open across its requests, which another store commits before, is refused at its
+    commit as the service reports a store's failure, to be run again (503), saying that another store committed first;
+    nothing it wrote is kept, and the same transaction run again commits."""
+    services = [Service.app([crm], DynamoDB.Store("t", store="shared", region=REGION)) for _ in range(2)]
+    here, there = (service.state.service.store for service in services)
+    here.transaction(first_note("n1", "first"))
+    http = TestClient(services[0])
+
+    def run(spec):
+        opened = http.post("/transactions").json()["transaction"]
+        plain = Plain.ToPlain(here).Transaction(here.expressed(spec))
+        assert http.post(f"/transactions/{opened}/exec", json={"expression": plain, "frames": [{}]}).status_code == 200
+        return http.post(f"/transactions/{opened}/commit")
+
+    overtaking(here, lambda: there.transaction(appended("n2", "there's")))
+    refused = run(appended("n3", "here's"))
+    assert refused.status_code == 503 and "another store committed first" in refused.text
+    assert lasts(here) == ["there's"] and [t["id"] for t in here.journal()] == ["note/n1", "append/n2"]
+    assert run(appended("n3", "here's")).status_code == 200 and lasts(here) == ["here's"]

@@ -3,27 +3,28 @@ interpreter of its own, coupled with it, reading and writing its index within th
 ([CAP-289: journals kept in DynamoDB](mbse:mbse-basis/docs/capabilities/README.md#CAP-289), as
 [the stacked stores proposal](mbse:mbse-basis/proposals/STACKED-STORES.md#a-cache-layer-and-the-layer-below), its third
 stage, and [the journal storage proposal](mbse:mbse-basis/proposals/JOURNAL-STORAGE.md) state), written against
-mbse-schemas' public interface, but for the two gaps of mbse-schemas 0.40.0 the README names (`Transaction._raise`,
-`Transaction._given`).
+mbse-schemas' public interface alone.
 
 `Store(table, store=name)` is kept in one partition of a DynamoDB table. It is a `Builders.Store` holding the schemas
-alone, which each process gives it by its installs, and its transaction is one of the table's:
+alone, which each process gives it by its installs, and its transaction is one of the table's, which its interpreter
+gives (`store.interpreter()`, a `Layer`), as every layer's interpreter gives its own (`Interpreter.transaction`):
 
-- `with store.transaction() as txn:` opens one: `txn.exec(frame, remainder, allow_write)` interprets the suffix of an
-  expression over input frames, as any layer's transaction does (`Transactions.Transaction`), by the store's
-  interpreter (`Layer`), whose reads come from the index within the transaction and whose writes it holds, read again
-  by the reads after them. The scope's end commits it: an owned object made with no owner is refused, the objects a
-  removal left with no owner deleted in cascade, the transaction recorded (`Provenance`, where installed), unique
-  clauses checked (CAP-293); then what it changed, a `Changes.Transaction`, the journal's next transaction, its position,
-  its index items and the head go out in one DynamoDB transaction (`TransactWriteItems`), on condition that the head is
-  where the transaction began, so that a commit another store made meanwhile is detected: the transaction is refused
-  (`Conflict`), to be run again by its writer, since its frames have been given. Where the scope raises, nothing is
-  written. Several `exec` calls are one transaction.
-- `store.transaction(expression)`, or a callback building one, executes it within a transaction of its own, over one
-  empty frame, writing, its frames given back; where another store committed first, it is caught up and interpreted
-  again, up to `attempts` times, then refused (`Conflict`): what the other committed may now refuse it.
+- `store.transduce(spec)` gives a transducer, as mbse-schemas' does: each call one transaction of the table's,
+  interpreting the expression over its input frames by the store's interpreter, whose reads come from the index
+  within the transaction and whose writes it holds, read again by the reads after them; its stream's last item, an
+  end (`References.OfEnd`), carries its outcome. At the stream's end it commits: an owned object made with no owner
+  is refused, the objects a removal left with no owner deleted in cascade, the transaction recorded (`Provenance`,
+  where installed), unique clauses checked (CAP-293); then what it changed, a `Changes.Transaction`, the journal's
+  next transaction, its position, its index items and the head go out in one DynamoDB transaction
+  (`TransactWriteItems`), on condition that the head is where the transaction began, so that a commit another store
+  made meanwhile is detected: the transaction is refused, nothing written, its outcome's `refusal` saying that another
+  store committed first. It is not interpreted again: its caller decides whether to run the transducer again, which
+  then begins where the other left the journal. Where it is refused otherwise, nothing is written.
+- The deprecated `store.transaction(spec)`, and its scope, `with store.transaction() as txn:` (several `exec` calls,
+  one transaction), are mbse-schemas' own, opening the same transaction: refused, each raises the error that refused
+  it, a commit another store made first a `RuntimeError`.
 - An install, an expression whose upsert or update binds a symbol of a meta-schema, run from its root, is run in the
-  store's schemas alone, committed at once: the table holds no schemas.
+  store's schemas alone, by their interpreter in memory, committed at once: the table holds no schemas.
 - `follow(follower)` gives `follower` each transaction committed, in commit order, as a one-transaction
   `Changes.Journal` as plain data: this store's own as it commits them, and others', committed by other processes, as
   it catches up: when a transaction of it begins, and on `poll()`. A cache layer over it, `Builders.Store(store)`, is
@@ -64,28 +65,18 @@ from typing import Any
 import boto3
 from botocore.exceptions import ClientError
 from mbse.Journals.Framework import Journals
-from mbse.Schemas.Framework import Builders, Plain
+from mbse.Schemas.Framework import Builders
 
-from .Layer import Layer, Transaction, digest, installs
+from .Layer import Layer, digest
 from .Table import create_table, environment
 
-__all__ = ["Store", "Layout", "Conflict", "PART_BYTES", "MAX_ACTIONS", "MAX_BYTES"]
+__all__ = ["Store", "Layout", "PART_BYTES", "MAX_ACTIONS", "MAX_BYTES"]
 
 PART_BYTES = 350_000  # a journal entry's part, or an object's, leaving room under DynamoDB's 400 KB item for its key
 MAX_ACTIONS = 100  # DynamoDB's limit on the items one TransactWriteItems writes
 MAX_BYTES = 3_500_000  # below DynamoDB's 4 MB limit on one TransactWriteItems, leaving room for keys
 WIDTH, PART_WIDTH = 20, 6  # digits in an entry's number and a part's, so that sort keys sort as numbers
 END = "~"  # sorts after every character a key holds after its prefix
-
-
-class Conflict(RuntimeError):
-    """Another store committed to the table first: a transaction given whole, each time it was interpreted again,
-    `attempts` times running; a transaction held open, whose frames have been given, at once. Nothing it wrote is kept,
-    and it may be run again."""
-
-
-class _Conflict(Exception):
-    """The head moved: another store committed first."""
 
 
 class Layout:
@@ -174,17 +165,16 @@ class _Index:
 
 class Store(Builders.Store):
     """A store kept in one partition, `store`, of the DynamoDB table `table`: a `Builders.Store` holding the schemas
-    alone, whose transaction is the table's, interpreted by its own interpreter (`Layer`).
+    alone, whose transaction is the table's, given by its own interpreter (`Layer`, `interpreter()`).
 
     Settings are as `Table.environment` reads them from `MBSE_DYNAMODB_*`, an argument overriding each: `region` and
     `endpoint_url` go to boto3 (`http://localhost:8000` for DynamoDB Local), `client`, where given, is used instead;
-    where `create`, the table is made if absent. `attempts` bounds how many times a transaction given whole is
-    interpreted again after another store committed first. `max_actions` and `max_bytes` bound what one DynamoDB
-    transaction writes; `part_bytes` a journal entry's part, or an object's. `layout` names the keys."""
+    where `create`, the table is made if absent. `max_actions` and `max_bytes` bound what one DynamoDB transaction
+    writes; `part_bytes` a journal entry's part, or an object's. `layout` names the keys."""
 
     def __init__(self, table: str | None = None, *, store: str | None = None, region: str | None = None,
                  endpoint_url: str | None = None, client: Any = None, create: bool | None = None,
-                 environ: Mapping[str, str] | None = None, attempts: int = 8, max_actions: int = MAX_ACTIONS,
+                 environ: Mapping[str, str] | None = None, max_actions: int = MAX_ACTIONS,
                  max_bytes: int = MAX_BYTES, part_bytes: int = PART_BYTES, layout: Layout | None = None) -> None:
         super().__init__()
         settings = environment(os.environ if environ is None else environ)
@@ -196,7 +186,7 @@ class Store(Builders.Store):
             "dynamodb", region_name=region, endpoint_url=endpoint_url)
         if (create if create is not None else settings["create"]):
             create_table(self.client, self.table)
-        self.attempts, self.max_actions, self.max_bytes, self.part_bytes = attempts, max_actions, max_bytes, part_bytes
+        self.max_actions, self.max_bytes, self.part_bytes = max_actions, max_bytes, part_bytes
         self.layout = layout or Layout()
         try:
             self.client.put_item(TableName=self.table, Item={**self._kept_key(self.layout.head), "seq": {"N": "0"},
@@ -214,58 +204,10 @@ class Store(Builders.Store):
 
     # --- Its transaction ---
 
-    def transaction(self, spec: Any = None) -> Any:
-        """With no `spec`, the scope of a transaction of the table's, giving it (`Layer.Transaction`): committed where
-        the scope ends, refused (`Conflict`) where another committed first, nothing written where it raises. With a
-        transaction's expression, or a callback building one, it executed within a transaction of its own over one
-        empty frame, writing, its frames given back, interpreted again where another store committed first; an
-        install run in the store's schemas alone."""
-        if spec is None:
-            return self._kept_scope(Conflict)
-        expression = self.expressed(spec)
-        if installs(self, Plain.ToPlain(self).Transaction(expression)):
-            return Builders.Store.transaction(self, expression)
-        for _ in range(self.attempts):
-            try:
-                with self._kept_scope(_Conflict) as txn:
-                    list(txn.exec(self.References.OfFrame(lambda f: f), expression, True))
-                # each frame as `Builders.Store.transaction` gives it, its terminal ones left out, as the transaction
-                # keeps it (`_given`): mbse-schemas gives no public function giving the frame of a `References.OfFrame`
-                # value (a gap of mbse-schemas 0.40.0)
-                return [frame for frame in txn._given if not frame.terminal]
-            except _Conflict:
-                continue
-        raise Conflict(f"{self.table}/{self.store_name}: other stores committed first {self.attempts} times running")
-
-    @contextlib.contextmanager
-    def _kept_scope(self, conflict: type[Exception]) -> Iterator[Transaction]:
-        """A transaction of the table's: begun once this store has caught up, so that it commits as the journal's
-        next; committed at the scope's end, or, where another committed first, `conflict` raised."""
-        layer = self._kept_layer
-        if layer.state is not None:
-            raise ValueError(f"{self.table}/{self.store_name}: a transaction is open on this store: one at a time")
-        self._kept_catch_up()
-        txn = layer.begin(self._kept_seq + 1)
-        journal = None
-        try:
-            yield txn
-            txn._raise()  # what mbse-schemas' scope raises at its end, which it gives no public name (0.40.0)
-            layer.settle()
-            layer.record()
-            layer.uniques()
-            changed = layer.changes(layer.held.log, layer.uid())
-            journal = None if changed is None else Plain.ToPlain(self)(self.registered("Changes.Transaction"), changed)
-            if journal is not None:
-                try:
-                    self._kept_commit(journal, layer.writes())
-                except _Conflict as error:
-                    raise conflict(f"{self.table}/{self.store_name}: another store committed first; nothing is written, "
-                                   "and the transaction may be run again") from error
-        finally:
-            layer.end()
-        if journal is not None:
-            for follower in list(self._kept_followers.values()):
-                follower([journal])
+    def interpreter(self) -> Layer:
+        """The store's interpreter (`Layer`), coupled with it, which gives its transaction (`Layer.transaction`), the
+        table's: what `store.transduce` and the deprecated `store.transaction` open."""
+        return self._kept_layer
 
     # --- Its follow, and the journal ---
 
@@ -410,7 +352,8 @@ class Store(Builders.Store):
             reasons = [reason.get("Code") for reason in error.response.get("CancellationReasons", [])]
             if code == "TransactionCanceledException" and (reasons[:1] in (["ConditionalCheckFailed"],
                                                                             ["TransactionConflict"]) or not reasons):
-                raise _Conflict() from error
+                raise RuntimeError(f"{self.table}/{self.store_name}: another store committed first: the transaction is "
+                                   "refused, nothing it wrote kept, and may be run again") from error
             raise
 
     def _kept_write_out(self, number: int) -> None:

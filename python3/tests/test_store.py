@@ -1,7 +1,7 @@
 """The store kept in DynamoDB's own cases (CAP-289), in a mocked DynamoDB: its transaction, held open over several
 `exec` calls and committed in one DynamoDB transaction; how DynamoDB orders its transactions, among several stores over
-one partition, each standing for a process of its own, a commit made meanwhile refused or interpreted again; what its
-followers are given; and what it keeps in the table, which is no snapshot."""
+one partition, each standing for a process of its own, a commit another store made first refusing the transaction,
+which its caller may run again; what its followers are given; and what it keeps in the table, which is no snapshot."""
 
 from __future__ import annotations
 
@@ -362,7 +362,7 @@ def test_read_only_it_halts_and_the_same_transaction_completes_it(aws):
                 lambda mu: mu.update(lambda u: u.apply([lambda p: p.symbols({"x": t.crm.Person}).spec([
                     lambda _: _.x.age(50)])]))]), True))
             assert [bool(plain_of(kept, frame).get("errors")) for frame in frames(items)] == [False, True]
-    assert len(raised.value.frames) == 2 and people(kept) == [("Ada", 3, [], [])]  # nothing written
+    assert people(kept) == [("Ada", 3, [], [])]  # nothing written
     assert older
 
 
@@ -515,37 +515,44 @@ def test_a_counted_object_is_kept_and_refused_by_reference(aws):
 # --- How DynamoDB orders transactions ---
 
 
-def test_a_transaction_overtaken_at_its_commit_is_caught_up_and_interpreted_again(aws):
-    """Where another commits between a transaction's beginning and its commit, DynamoDB refuses its commit on the
-    head's condition: a transaction given whole is caught up and interpreted again, which what the other committed
-    may change, and both are kept, in the order DynamoDB gave; its followers are given both, in that order."""
+def test_a_transaction_another_store_committed_before_is_refused_and_run_again_by_its_caller(aws):
+    """Where another store commits between a transaction's beginning and its commit, DynamoDB refuses its commit on the
+    head's condition: the transaction is refused, nothing written, its outcome saying that another store committed
+    first, and it is not interpreted again; its caller runs the transducer again, a transaction of its own, which
+    begins where the other left the journal, which what the other committed may change; its followers are given both,
+    in the order DynamoDB gave."""
     one, two = process(), process()
     one.transaction(first_note("n1", "first"))
     seen = []
     two.follow(seen.append)
+    transducer = two.transduce(appended("n3", "two's"))
     overtaking(two, lambda: one.transaction(appended("n2", "one's")))
-    two.transaction(appended("n3", "two's"))  # after n2, as it finds it once caught up
+    *_, end = transducer()  # nothing raised
+    assert end.committed.get() is False and end.refusal.kind.get() == "RuntimeError"
+    assert end.refusal.subterm.get() == "$" and "another store committed first" in end.refusal.message.get()
+    assert [t["id"] for t in two.journal()] == ["note/n1", "append/n2"] and lasts(two) == ["one's"]
+    *_, end = transducer()  # run again by its caller: after n2, as it finds it once caught up
+    assert end.committed.get() is True
     assert [t["id"] for t in two.journal()] == ["note/n1", "append/n2", "append/n3"]
     assert [journal[0]["id"] for journal in seen] == ["note/n1", "append/n2", "append/n3"] and lasts(two) == ["two's"]
 
 
-def test_a_transaction_held_open_overtaken_is_refused(aws):
-    """A transaction held open over `exec` calls, whose frames have been given, cannot be interpreted again: overtaken
-    at its commit, it is refused, nothing it wrote kept, to be run again by its writer."""
+def test_the_deprecated_transaction_raises_the_refusal(aws):
+    """`store.transaction(spec)`, deprecated, and its scope, held open over `exec` calls, raise what refuses the
+    transaction where another store committed first, nothing it wrote kept, to be run again by its writer."""
     one, two = process(), process()
     one.transaction(first_note("n1", "first"))
-    with pytest.raises(DynamoDB.Conflict, match="another store committed first"):
-        with two.transaction() as txn:
-            list(txn.exec(lambda f: f, appended("n3", "two's"), True))
-            one.transaction(appended("n2", "one's"))
+    overtaking(two, lambda: one.transaction(appended("n2", "one's")))
+    with pytest.raises(RuntimeError, match="another store committed first"):
+        two.transaction(appended("n3", "two's"))
     assert [t["id"] for t in two.journal()] == ["note/n1", "append/n2"] and lasts(two) == ["one's"]
-
-
-def test_overtaken_again_and_again_it_gives_up(aws):
-    one, two = process(), process(attempts=1)
-    overtaking(two, lambda: one.transaction(person("bob", "Bob")))
-    with pytest.raises(DynamoDB.Conflict, match="1 times running"):
-        two.transaction(person("cy", "Cy"))
+    with pytest.raises(RuntimeError, match="another store committed first"):
+        with two.transaction() as txn:
+            list(txn.exec(lambda f: f, appended("n4", "two's"), True))
+            one.transaction(appended("n5", "one's again"))
+    assert [t["id"] for t in two.journal()] == ["note/n1", "append/n2", "append/n5"] and lasts(two) == ["one's again"]
+    two.transaction(appended("n4", "two's"))  # run again
+    assert lasts(two) == ["two's"]
 
 
 def test_two_writers_appending_after_one_last(aws):

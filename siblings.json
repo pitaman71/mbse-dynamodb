@@ -1,13 +1,13 @@
 {
   "mbse-schemas": {
     "repository": "git@github.com:pitaman71/mbse-schemas.git",
-    "commit": "1484581b0075b1808d7b980a334e317987975f50",
-    "version": "0.40.0"
+    "commit": "185d0158d79b3113493e9775683f893a37e0833b",
+    "version": "0.41.2"
   },
   "mbse-rest": {
     "repository": "git@github.com:pitaman71/mbse-rest.git",
-    "commit": "e7428d9340f280446eba69ec98204c93cab35826",
-    "version": "0.6.0"
+    "commit": "36cb1cfeaf447de6466f186413a1b997ed8d7016",
+    "version": "0.6.1"
   },
   "mbse-demo-apps": {
     "repository": "git@github.com:pitaman71/mbse-demo-apps.git",
