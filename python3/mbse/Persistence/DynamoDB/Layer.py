@@ -7,7 +7,7 @@ database's transaction ... and its writes").
 `Layer` is a `Transactions.Interpreter`, mbse-schemas' base class, which holds what every layer interprets alike: the
 walk of the terms, symbols, frames, errors, unique clauses at commit and the stream. It gives the base class its hooks
 from the index, each read made within the transaction and each write held in it, read again by the reads after it,
-until the store commits the transaction whole (`Store`):
+until the transaction commits whole:
 
 - a symbol's candidates by schema (`candidates`), from the items of the objects of the schema and of each schema refining
   it (`X#<schema>#`), in the order they were made;
@@ -21,6 +21,12 @@ gives them. An entry is likewise `{"eid", "relation", "links", "values", "persis
 its `oid`. Schema objects are the store's own, read as mbse-schemas' interpreter of a store in memory reads them
 (`Transactions.InMemory`): the index holds no schemas, each process giving its store its installs.
 
+It gives its transaction, as every layer gives its own (`Interpreter.transaction`), which mbse-schemas'
+`store.transduce` and the deprecated `store.transaction` open: begun once the store has caught up, at the journal's
+head, so that it commits as the journal's next; committed at its end, in one DynamoDB transaction on condition that
+the head has not moved (`Store`). Where another store committed first, it is refused, nothing written, and not
+interpreted again: its caller runs it again, where it likes, as a transducer is run again.
+
 What a transaction changed is read, net, from its log of writes (`changes`), and gathered as a `Changes.Transaction`
 (mbse-schemas' journal language) by mbse-schemas' `Changes.gather`, as every layer's is: the journal transaction the
 store commits. A frame given back is its journal, the state its path's clauses referenced or changed, which mbse-schemas
@@ -32,15 +38,16 @@ alone.
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import itertools
 import json
 import uuid
-from collections.abc import Iterable, Iterator, Mapping
+from collections.abc import Iterator, Mapping
 from types import SimpleNamespace
 from typing import Any
 
-from mbse.Schemas.Framework import Builders, Changes, Plain, Provenance, Schemas, Transactions
+from mbse.Schemas.Framework import Changes, Plain, Provenance, Schemas, Transactions
 from mbse.Schemas.Framework.Transactions import Refused
 
 __all__ = ["Layer", "Transaction", "canonical", "digest", "installs"]
@@ -121,10 +128,10 @@ def _from_root(expression: Any, term: Any) -> bool:
 
 
 class Transaction(Transactions.Transaction):
-    """The transaction open on a store kept in DynamoDB, which `with store.transaction() as txn:` gives: its `exec`, as
-    mbse-schemas' transaction gives it, refused at once once the transaction has ended. Its scope's end raises what
-    mbse-schemas' transaction raises there: an error its `exec` raised having written, else the first error annotated
-    on a frame it gave (`Transactions.Transaction._raise`, which `Store` calls)."""
+    """The transaction open on a store kept in DynamoDB, which its interpreter's `transaction()` gives: its `exec`, as
+    mbse-schemas' transaction gives it, refused at once once the transaction has ended. Where it is refused
+    (`refusal`: an error its `exec` raised having written, else the first error annotated on a frame it gave), it
+    commits nothing."""
 
     def __init__(self, layer: Layer, life: Any) -> None:
         super().__init__(layer, life)
@@ -139,8 +146,7 @@ class Transaction(Transactions.Transaction):
 class _State:
     """A transaction's state: the rows and entries it read or made, as it holds them; what the index held of each row
     before it; its log of writes; and what it is known by. What it wrote stays until it ends: a write that fails
-    leaves what it wrote, and the transaction, refused, commits nothing (mbse-schemas 0.40.0, one proposals per
-    transaction)."""
+    leaves what it wrote, and the transaction, refused, commits nothing (`Transaction.refusal`)."""
 
     def __init__(self, seq: int) -> None:
         self.seq = seq  # the number of the journal's transaction it commits as
@@ -182,6 +188,41 @@ class Layer(Transactions.Interpreter):
 
     # --- The transaction ---
 
+    @contextlib.contextmanager
+    def transaction(self) -> Iterator[Transaction]:
+        """The store's transaction (`Interpreter.transaction`), one at a time: begun once the store has caught up, at
+        the journal's head, so that it commits as the journal's next; giving the transaction open. At its end, where it
+        is refused (`Transaction.refusal`), it raises that error, nothing written; else an owned object made with no
+        owner is refused, those a removal left with no owner deleted in cascade (`settle`), the transaction recorded
+        (`record`), unique clauses checked (`uniques`), and what it changed, a `Changes.Transaction`, committed with its
+        index items in one DynamoDB transaction, on condition that the head is where it began. Where another store
+        committed first, it is refused (`RuntimeError`), nothing written: its frames have been given, and it is not
+        interpreted again; its caller may run it again. Where its scope raises, nothing is written. Once committed, the
+        store's followers are given its journal."""
+        store = self.store
+        if self.state is not None:
+            raise ValueError(f"{store.table}/{store.store_name}: a transaction is open on this store: one at a time")
+        store._kept_catch_up()
+        txn = self.begin(store._kept_seq + 1)
+        journal = None
+        try:
+            yield txn
+            refusal = txn.refusal
+            if refusal is not None:
+                raise refusal.error  # type: ignore[misc]
+            self.settle()
+            self.record()
+            self.uniques()
+            changed = self.changes(self.held.log, self.uid())
+            journal = None if changed is None else Plain.ToPlain(store)(store.registered("Changes.Transaction"), changed)
+            if journal is not None:
+                store._kept_commit(journal, self.writes())
+        finally:
+            self.end()
+        if journal is not None:
+            for follower in list(store._kept_followers.values()):
+                follower([journal])
+
     def begin(self, seq: int) -> Transaction:
         """A transaction, to commit as the journal's transaction `seq`."""
         self.state = _State(seq)
@@ -206,8 +247,8 @@ class Layer(Transactions.Interpreter):
         """`txn.exec`: `remainder` the visitor of the term where execution starts, a callback building an expression,
         built as an expression is, outside the transaction, or None; an install, an expression whose upsert or update
         binds a symbol of a meta-schema, executed from its root, is run in the store's schemas alone, which the table
-        does not hold, committed at once; the first expression given is the transaction's own, its uid and its
-        record's."""
+        does not hold, within a transaction of theirs, their interpreter's (`InMemory`), committed at once; the first
+        expression given is the transaction's own, its uid and its record's."""
         store = self.store
         term = remainder if remainder is None or hasattr(remainder, "as_schema") else store.expressed(remainder)
         if term is None:
@@ -216,7 +257,7 @@ class Layer(Transactions.Interpreter):
         plain = Plain.ToPlain(store).Transaction(expression)
         if _from_root(expression, term) and installs(store, plain):
             inputs = [frame] if hasattr(frame, "as_schema") or callable(frame) else list(frame)
-            with Builders.Store.transaction(store) as local:
+            with self.schemas.transaction() as local:
                 items = list(local.exec(inputs, expression, allow_write))
             return iter(items)
         state = self.held
@@ -344,8 +385,13 @@ class Layer(Transactions.Interpreter):
         return self.schemas.named(schema, name)
 
     def designated(self, path: Any) -> Any:
+        """The object `path` designates, read within the transaction open; outside one, as a spec is built, only a
+        schema object, the store's own, as a store in memory holding the schemas alone designates it: the index is read
+        within a transaction alone."""
         if path["singleton"] == ".":
             return self.store.held(path)  # a schema object, the store's own
+        if self.state is None:
+            return self.schemas.designated(path)  # outside a transaction: as the schemas alone designate it
         state = self.held
         key = canonical(path)
         if key in state.paths:

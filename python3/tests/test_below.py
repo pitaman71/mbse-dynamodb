@@ -15,6 +15,7 @@ from mbse.Persistence.DynamoDB.Store import Store
 
 from conftest import REGION
 from notebooks import cells, namespace
+from test_store import DESIGNATED
 
 SUITE = cells("mbse-schemas", "36_Below.ipynb")
 IN_MEMORY = "    lower = seeded(B.Store())\n"
@@ -134,7 +135,13 @@ def _changed(case, source):
     return source
 
 
-@pytest.mark.parametrize("case,source", [pytest.param(case, source, id=case) for case, source in SUITE[1:]])
+# The cases whose cache layer copies an expression naming an object by its reference into the layer below, within its
+# transaction: a gap of mbse-schemas 0.41.1 (`test_store.DESIGNATED`).
+COPIED_BY_REFERENCE = {"BLW-02", "BLW-09", "BLW-10", "BLW-11", "BLW-13", "BLW-16", "BLW-17"}
+
+
+@pytest.mark.parametrize("case,source", [pytest.param(case, source, id=case, marks=[DESIGNATED] * (
+    case in COPIED_BY_REFERENCE)) for case, source in SUITE[1:]])
 def test_blw_case_over_dynamodb(run, case, source):
     run(case, source)
 

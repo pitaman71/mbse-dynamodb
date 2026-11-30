@@ -23,14 +23,16 @@ def private(cls):
 
 
 def test_the_layer_is_an_interpreter_of_its_own_and_overrides_no_private_name(aws):
-    """`Layer` is a `Transactions.Interpreter`, giving each hook the base class asks for, and the store's transaction a
-    `Transactions.Transaction`; neither, nor the store, a `Builders.Store`, defines a name the class it extends keeps
-    private (mbse-basis CAP-306), nor names a private name of mbse-schemas' modules: each uses mbse-schemas' public
-    interface alone."""
+    """`Layer` is a `Transactions.Interpreter`, giving each hook the base class asks for, the store's transaction among
+    them (`transaction()`), a `Transactions.Transaction`; the store gives it as its interpreter (`store.interpreter()`)
+    and overrides no transaction of mbse-schemas'; neither, nor the store, a `Builders.Store`, defines a name the class
+    it extends keeps private (mbse-basis CAP-306), nor names a private name of mbse-schemas' modules, nor of its
+    transaction: each uses mbse-schemas' public interface alone."""
     kept = process()
     layer = kept._kept_layer
     assert isinstance(layer, Transactions.Interpreter) and not Transactions.Interpreter.__abstractmethods__ - set(
         vars(Layer.Layer))
+    assert kept.interpreter() is layer and not {"transaction", "transduce"} & set(vars(DynamoDB.Store))
     taken = set().union(*(private(cls) for cls in Transactions.Interpreter.__mro__))
     assert not private(Layer.Layer) & taken
     assert not private(Layer.Transaction) & set().union(*(private(cls) for cls in Transactions.Transaction.__mro__))
@@ -41,21 +43,33 @@ def test_the_layer_is_an_interpreter_of_its_own_and_overrides_no_private_name(aw
     for module in (Layer, DynamoDB):
         source = inspect.getsource(module)
         assert not re.findall(rf"\b(?:{modules})\._\w+", source) and "_check_uniques" not in source
-    # a transaction's private names, the two gaps of mbse-schemas 0.40.0 the README names, and no other
-    assert set(re.findall(r"\btxn\._(\w+)", inspect.getsource(DynamoDB) + inspect.getsource(Layer))) == {"raise", "given"}
-    with kept.transaction() as txn:
+    assert not re.findall(r"\btxn\._\w+", inspect.getsource(DynamoDB) + inspect.getsource(Layer))
+    with layer.transaction() as txn:
         assert isinstance(txn, Transactions.Transaction) and layer.state is not None and layer.life is txn.life_
     assert layer.state is None and layer.life is None
+    with kept.transaction() as txn:  # the deprecated scope: the same transaction, the layer's
+        assert isinstance(txn, Layer.Transaction) and layer.state is not None
+    assert layer.state is None
     layer.end()  # ended twice: nothing more
 
 
 def test_outside_its_transaction_it_reads_nothing(aws):
-    """Its interpreter reads and writes within a transaction alone; a transaction's exec is refused once it has ended;
+    """Its interpreter reads and writes within a transaction alone, each object read the same row each time; a
+    transaction's exec is refused once it has ended;
     a store holds one transaction open at a time; a callback is given the store's schemas by name, and no private
     name."""
     kept = process()
+    kept.transaction(person("ada", "Ada"))
     with pytest.raises(ValueError, match="within a transaction"):
         kept._kept_layer.candidates(kept.registered("crm.Person"))
+    # outside a transaction, as a spec naming an object by its reference is built, the index is not read: the object
+    # is designated as the store's schemas alone designate it, none
+    assert kept.interpreter().designated(contact("ada")) is None and held_age(kept._kept_layer) is None
+    with kept.transaction():  # within one, an object is the same row each time it is read, by path or by schema
+        layer = kept.interpreter()
+        ada = layer.designated(contact("ada"))
+        assert layer.candidates(kept.registered("crm.Person")) == [ada] and layer.candidates(
+            kept.registered("crm.Person"))[0] is ada
     with kept.transaction() as txn:
         with pytest.raises(ValueError, match="one at a time"):
             kept.transaction(person("ada", "Ada"))
@@ -96,8 +110,9 @@ def test_schema_objects_are_read_as_a_store_in_memory_reads_them(aws):
 
 def test_an_error_raised_having_written_refuses_the_commit(aws):
     """An error of no one frame, which `txn.exec` raises after the input frame's interpretation wrote: what it wrote
-    stays until the transaction ends, and caught, the scope's end raises it, the table written nothing (mbse-schemas
-    0.40.0, LAY-06); one raised before anything was written leaves the transaction to commit."""
+    stays until the transaction ends, and caught, it refuses the transaction (`txn.refusal`), whose end raises it, the
+    table written nothing (mbse-schemas LAY-06); one raised before anything was written leaves the transaction to
+    commit. Through `store.transduce`, the same refusal is the outcome, nothing raised."""
     kept = process()
     kept.transaction(person("ada", "Ada", 36))
     layer, length = kept._kept_layer, len(kept.journal())
@@ -113,7 +128,11 @@ def test_an_error_raised_having_written_refuses_the_commit(aws):
                 list(txn.exec(lambda f: f, aged("Ada", 40), True))
             errors.append(caught.value)
             assert held_age(layer) == 40  # what it wrote, until the transaction ends
+            assert txn.refusal.error is caught.value and txn.refusal.subterm == "$"
     assert raised.value is errors[0] and len(kept.journal()) == length and people(kept)[0][1] == 36
+    *_, end = kept.transduce(aged("Ada", 40))()  # nothing raised: refused, its outcome
+    assert end.committed.get() is False and end.refusal.kind.get() == "LookupError"
+    assert end.refusal.message.get() == "no reference to give" and len(kept.journal()) == length
     layer.given = given
     with kept.transaction() as txn:
         with pytest.raises(TypeError, match="txn.exec takes frames"):
@@ -123,8 +142,9 @@ def test_an_error_raised_having_written_refuses_the_commit(aws):
 
 
 def held_age(layer):
-    """Ada's age, as the transaction open holds it."""
-    return layer.designated(contact("ada"))["values"]["age"]
+    """Ada's age, as the transaction open holds it; None where no transaction is open, nothing read."""
+    ada = layer.designated(contact("ada"))
+    return None if ada is None else ada["values"].get("age")
 
 
 def test_a_removal_and_its_owner_given_again_in_one_transaction(aws):
@@ -136,7 +156,7 @@ def test_a_removal_and_its_owner_given_again_in_one_transaction(aws):
     for spec in (person("ada", "Ada"), person("bob", "Bob"), first_note("n1", "first"), first_note("n2", "second")):
         kept.transaction(spec)
     assert lasts(kept) == ["second"]  # the last replaced: one at most
-    churn = lambda t: t.uid("churn/1").mutations([lambda mu: mu.map(lambda m: m.symbols([lambda p: p.symbols(  # noqa
+    churn = kept.expressed(lambda t: t.uid("churn/1").mutations([lambda mu: mu.map(lambda m: m.symbols([lambda p: p.symbols(  # noqa
         {"x": reference(t._store, contact("ada")), "y": reference(t._store, contact("bob")), "b": t.crm.Book})])).then([
             lambda w: w.update(lambda u: u.apply([lambda p: p.symbols({"x": reference(t._store, contact("ada")),
                                                                       "y": reference(t._store, contact("bob")),
@@ -146,7 +166,7 @@ def test_a_removal_and_its_owner_given_again_in_one_transaction(aws):
                 lambda _: _.b.contacts(lambda a: a.remove(lambda e: e.key("ada"))),
                 lambda _: _.b.contacts({"robert": lambda e: e.contact(_.y)}),
                 lambda _: _.b.contacts(lambda a: a.remove(lambda e: e.key("bob"))),
-                lambda _: _.y.name("Robert"), lambda _: _.y.name("Bob")])]))])])
+                lambda _: _.y.name("Robert"), lambda _: _.y.name("Bob")])]))])]))  # built before it is given (DESIGNATED)
     with kept.transaction() as txn:
         (frame,) = frames(txn.exec(lambda f: f, churn, True))
         given = Plain.ToPlain(kept)(frame.as_schema(), frame)  # deleted, or left with no owner: no reference
